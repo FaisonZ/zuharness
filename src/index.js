@@ -1,17 +1,9 @@
 import readline from 'node:readline';
 
 const systemPrompt = [
-    'The included prompt is a JSON array that contains all the prompts and responses for the current context.',
-    'The first element in the array is the oldest prompt, and the last element is the current prompt that needs a response.',
-    'The format of each array item is this:',
-    '```JSON',
-    '{',
-    '  "prompt": "The user prompt",',
-    '  "response": "The LLM response for the prompt"',
-    '}',
-    '```',
-    'For the current prompt (the last element), response will be an empty string.',
-    'Answer the current prompt in normal form that you would answer any other prompt.',
+    'You are an LLM that has memory. Your memory is below, in the form of a JSON array. Each element is a JSON object.',
+    'Each object has two fields: prompt and response. The prompt field is a prompt you previously received. The response field is the response you generated for the prompt in the same object.',
+    'Here is your memory:',
 ].join("\n");
 
 const commands = [
@@ -109,11 +101,16 @@ function multilinePrompt(promptText = '>>> ') {
 }
 
 /**
+ * @param {string} prompt
  * @param {SessionEntry[]} context
  * @param {string} endpoint
  */
-async function generateAnswer(context, endpoint) {
-    const id = context.length - 1;
+async function generateAnswer(prompt, context, endpoint) {
+    const systemPromptMemory = [
+        '```JSON',
+        JSON.stringify(context),
+        '```',
+    ].join("\n");
 
     const opts = {
         method: 'POST',
@@ -122,19 +119,23 @@ async function generateAnswer(context, endpoint) {
         },
         body: JSON.stringify({
             model: 'gemma4:e2b',
-            system: systemPrompt,
-            prompt: JSON.stringify(context),
+            system: `${systemPrompt}\n${systemPromptMemory}`,
+            prompt,
             stream: false,
             keep_alive: '0',
         }),
     };
+    console.log(opts);
 
     const res = await fetch(`${endpoint}/api/generate`, opts);
 
     const data = await res.json();
 
     console.log(data);
-    context[id].response = data.response;
+    context.push({
+        prompt,
+        response: data.response,
+    });
     console.log(data.response);
 
     Promise.resolve();
@@ -189,13 +190,8 @@ async function main(endpoint) {
                     break;
             }
         } else {
-            session.push({
-                prompt: userInput,
-                response: '',
-            });
-
             // Send prompt.
-            await generateAnswer(session, endpoint);
+            await generateAnswer(userInput, session, endpoint);
         }
 
         if (looping) {

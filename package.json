@@ -1,0 +1,13 @@
+{
+  "name": "harness",
+  "version": "1.0.0",
+  "description": "- [ ] Basic TUI that allows user input and gives some canned response - [ ] Build out session history   - [ ] Hold in memory   - [ ] Save to a file - [ ] Allow to remove items from context - [ ] Allow items to be pulled back into context - [ ] Send requests to the LLM",
+  "license": "ISC",
+  "author": "",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  }
+}

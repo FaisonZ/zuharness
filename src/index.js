@@ -1,10 +1,17 @@
 import readline from 'node:readline';
+const systemMessage = 'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies. Do not talk overly long, if a prompt is best answered with a few words, use no more than a few sentences.';
 
-const systemPrompt = [
-    'You are an LLM that has memory. Your memory is below, in the form of a JSON array. Each element is a JSON object.',
-    'Each object has two fields: prompt and response. The prompt field is a prompt you previously received. The response field is the response you generated for the prompt in the same object.',
-    'Here is your memory:',
-].join("\n");
+/** @type {ChatTool[]} */
+const tools = [
+    {
+        type: 'function',
+        function: {
+            name: 'pwd',
+            description: 'This gets the path of the current working directory. Use this tool if you ever need to determine the current working directory.',
+            parameters: {},
+        },
+    },
+];
 
 const commands = [
     'Available Commands:',
@@ -17,7 +24,13 @@ const commands = [
     'use meta + enter to add another line',
 ].join("\n");
 
-/** @returns {Promise<string>} */
+/**
+ * NOTE: This is the on thing I had Google's free AI generate. I only want to
+ *       explore building with AI, not making a text input that allows multiple
+ *       lines.
+ * @param {string} promptText;
+ * @returns {Promise<string>}
+ */
 function multilinePrompt(promptText = '>>> ') {
     return new Promise((resolve) => {
         const lines = [''];
@@ -102,15 +115,16 @@ function multilinePrompt(promptText = '>>> ') {
 
 /**
  * @param {string} prompt
- * @param {SessionEntry[]} context
+ * @param {ChatMessage[]} messages
  * @param {string} endpoint
  */
-async function generateAnswer(prompt, context, endpoint) {
-    const systemPromptMemory = [
-        '```JSON',
-        JSON.stringify(context),
-        '```',
-    ].join("\n");
+async function generateAnswer(prompt, messages, endpoint) {
+    if (prompt) {
+        messages.push({
+            role: 'user',
+            content: prompt,
+        });
+    }
 
     const opts = {
         method: 'POST',
@@ -119,24 +133,51 @@ async function generateAnswer(prompt, context, endpoint) {
         },
         body: JSON.stringify({
             model: 'gemma4:e2b',
-            system: `${systemPrompt}\n${systemPromptMemory}`,
-            prompt,
+            messages,
             stream: false,
             keep_alive: '0',
+            tools,
         }),
     };
     console.log(opts);
 
-    const res = await fetch(`${endpoint}/api/generate`, opts);
+    const res = await fetch(`${endpoint}/api/chat`, opts);
 
     const data = await res.json();
 
     console.log(data);
-    context.push({
-        prompt,
-        response: data.response,
-    });
-    console.log(data.response);
+    const {
+        role,
+        content,
+        tool_calls = [],
+    } = data.message;
+
+    if (tool_calls.length) {
+        messages.push({
+            role,
+            content,
+            tool_calls,
+        });
+
+        console.log(tool_calls);
+        if (tool_calls[0].function.name === 'pwd') {
+            messages.push({
+                role: 'tool',
+                tool_call_id: tool_calls[0].id,
+                tool_name: 'pwd',
+                content: process.cwd(),
+            });
+
+            await generateAnswer(null, messages, endpoint);
+        }
+    } else {
+        messages.push({
+            role,
+            content,
+        });
+
+        console.log(content);
+    }
 
     Promise.resolve();
 }
@@ -147,12 +188,38 @@ async function generateAnswer(prompt, context, endpoint) {
  * @property {string} response
  */
 
+/** @typedef {'system'|'user'|'assistant'|'tool'} ChatMessageRole */
+
+/**
+ * @typedef {Object}   ChatToolFunction
+ * @property {string}  name
+ * @property {Object}  parameters
+ * @property {string?} description
+ */
+
+/**
+ * @typedef {Object}            ChatTool
+ * @property {'function'}       type
+ * @property {ChatToolFunction} function
+ */
+
+/**
+ * @typedef {Object}           ChatMessage
+ * @property {ChatMessageRole} role
+ * @property {string}          content
+ * @property {string[]?}       images
+ * @property {ChatTool[]?}     tool_calls
+ */
+
 /**
  * @param {string} endpoint
  */
 async function main(endpoint) {
-    /** @type {SessionEntry[]} */
-    let session = [];
+    /** @type {ChatMessage[]} */
+    let messages = [{
+        role: 'system',
+        content: systemMessage,
+    }];
     let looping = true;
 
     while (looping) {
@@ -171,19 +238,21 @@ async function main(endpoint) {
                     break;
                 case 'session':
                     console.log("Session info:");
-                    if (session.length) {
-                        session.forEach((s) => console.log(`PROMPT:\n${s.prompt}\nRESPONSE:\n${s.response}\n---`));
+                    if (messages.length) {
+                        console.log('TODO');
                     } else {
                         console.log('  empty');
                     }
                     break;
                 case 'clear':
-                    session = [];
+                    messages = [{
+                        role: 'system',
+                        content: systemMessage,
+                    }];
                     console.log('Session cleared');
                     break;
                 case 'rewind':
-                    session = session.slice(0, -1);
-                    console.log('Removing previous prompt from context');
+                    console.log('TODO');
                     break;
                 default:
                     console.log('ERROR: Unknown command');
@@ -191,7 +260,7 @@ async function main(endpoint) {
             }
         } else {
             // Send prompt.
-            await generateAnswer(userInput, session, endpoint);
+            await generateAnswer(userInput, messages, endpoint);
         }
 
         if (looping) {

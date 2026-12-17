@@ -1,3 +1,4 @@
+import { readdir } from 'node:fs/promises';
 import readline from 'node:readline';
 const systemMessage = 'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies. Do not talk overly long, if a prompt is best answered with a few words, use no more than a few sentences.';
 
@@ -8,6 +9,14 @@ const tools = [
         function: {
             name: 'pwd',
             description: 'This gets the path of the current working directory. Use this tool if you ever need to determine the current working directory.',
+            parameters: {},
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'ls',
+            description: 'This gets a list of all things inside the current directory. Each item is listed, separated by a comma.',
             parameters: {},
         },
     },
@@ -160,16 +169,25 @@ async function generateAnswer(prompt, messages, endpoint) {
         });
 
         console.log(tool_calls);
-        if (tool_calls[0].function.name === 'pwd') {
-            messages.push({
-                role: 'tool',
-                tool_call_id: tool_calls[0].id,
-                tool_name: 'pwd',
-                content: process.cwd(),
-            });
-
-            await generateAnswer(null, messages, endpoint);
+        switch (tool_calls[0].function.name) {
+            case 'pwd':
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: tool_calls[0].id,
+                    tool_name: 'pwd',
+                    content: process.cwd(),
+                });
+                break;
+            case 'ls':
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: tool_calls[0].id,
+                    tool_name: 'ls',
+                    content: (await readdir(process.cwd())).join(', '),
+                });
+                break;
         }
+        await generateAnswer(null, messages, endpoint);
     } else {
         messages.push({
             role,

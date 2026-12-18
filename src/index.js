@@ -3,36 +3,6 @@ import path from 'node:path';
 
 import { getSessionIds, multilinePrompt, readJsonFile, saveJsonArray, writeStringToFile } from './utils-from-ai.js';
 
-const systemMessage = [
-    'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies.',
-    'Do not talk overly long, if a prompt is best answered with a few words, use no more than a few sentences.'
-].join("\n");
-
-const appDataPath = path.join(os.homedir(), '.local', 'share', 'zuharness');
-const sessionsPath = path.join(appDataPath, 'sessions');
-
-/** @type {ChatMessage[]} */
-let messages = [{
-    role: 'system',
-    content: systemMessage,
-}];
-
-/**
- * @param {string} id
- */
-function getSessionPathFromId(id) {
-    return path.join(sessionsPath, `session-${id}.json`);
-}
-
-/**
- * @param {string} id
- * @param {ChatMessage[]} messages
- */
-async function saveSession(id, messages) {
-    const sessionPath = getSessionPathFromId(id);
-    await saveJsonArray(sessionPath, messages);
-}
-
 /** @type {ChatTool[]} */
 const tools = [
     {
@@ -64,7 +34,68 @@ const tools = [
             },
         },
     },
+    {
+        type: 'function',
+        function: {
+            name: 'generate_html_save_to_file',
+            description: 'This is used to create html and save it to a file.',
+            parameters: {
+                type: 'object',
+                required: ['filepath', 'prompt'],
+                properties: {
+                    filepath: {
+                        type: 'string',
+                        description: 'The path for the html file that you want to save the html to. It must have the extension `html`',
+                    },
+                    prompt: {
+                        type: 'string',
+                        description: 'The instructions and requirements for the html to generate. Do not include the filepath or filename in this.',
+                    },
+                },
+            },
+        },
+    },
 ];
+
+const MODELS = {
+    orchestrator: {
+        model: 'gemma4:e2b',
+        sendTools: true,
+        systemMessage: [
+            'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies.',
+            'Do not talk overly long, if a prompt is best answered with a few words, use no more than a few sentences.'
+        ].join("\n"),
+    },
+    webDev: {
+        model: 'llama3:8b',
+        sendTools: false,
+        systemMessage: [
+            'You are a web developer who prides himself in handcrafting html and styling with tailwind classes.',
+            'You take and understand requirements, following them to the tee. And you determine creative ways to deliver on those requirements.',
+            'You also have a good eye for design and styling, making clean designs that are accessibile and not messy.',
+            'Also, you understand WCAG 2.1 and use semantic HTML for optimal accessibility.',
+        ].join("\n"),
+    },
+};
+
+const appDataPath = path.join(os.homedir(), '.local', 'share', 'zuharness');
+const sessionsPath = path.join(appDataPath, 'sessions');
+
+/**
+ * @param {string} id
+ */
+function getSessionPathFromId(id) {
+    return path.join(sessionsPath, `session-${id}.json`);
+}
+
+/**
+ * @param {string} id
+ * @param {ChatMessage[]} messages
+ */
+async function saveSession(id, messages) {
+    const sessionPath = getSessionPathFromId(id);
+    await saveJsonArray(sessionPath, messages);
+}
 
 const commands = [
     'Available Commands:',
@@ -80,15 +111,15 @@ const commands = [
     'use meta + enter to add another line',
 ].join("\n");
 
-async function sendMessages(model, sendTools, messages, endpoint) {
+async function sendMessages(model, messages, endpoint) {
     const body = {
-        model,
+        model: MODELS[model].model,
         messages,
         stream: false,
         keep_alive: '0',
     };
 
-    if (sendTools) {
+    if (MODELS[model].sendTools) {
         body.tools = tools;
     }
 
@@ -117,37 +148,50 @@ async function handleToolCalls(messages) {
     }
 
     for (const toolCall of lastMessage.tool_calls) {
-        switch (toolCall.function.name){
-            case 'pwd':
+        const toolName = toolCall.function.name;
+
+        if (toolName === 'pwd') {
+            messages.push({
+                role: 'tool',
+                tool_call_id: toolCall.id,
+                tool_name: 'pwd',
+                content: process.cwd(),
+            });
+        } else if (toolName === 'save_to_file') {
+            const {
+                filepath,
+                content,
+            } = toolCall.function.arguments;
+            try {
+                await writeStringToFile(filepath, content, process.cwd());
                 messages.push({
                     role: 'tool',
                     tool_call_id: toolCall.id,
-                    tool_name: 'pwd',
-                    content: process.cwd(),
+                    tool_name: 'save_to_file',
+                    content: 'Content saved to file',
                 });
-                break;
-            case 'save_to_file':
-                const {
-                    filepath,
-                    content,
-                } = toolCall.function.arguments;
-                try {
-                    await writeStringToFile(filepath, content, process.cwd());
-                    messages.push({
-                        role: 'tool',
-                        tool_call_id: toolCall.id,
-                        tool_name: 'save_to_file',
-                        content: 'Content saved to file',
-                    });
-                } catch(e) {
-                    messages.push({
-                        role: 'tool',
-                        tool_call_id: toolCall.id,
-                        tool_name: 'save_to_file',
-                        content: `Error saving file: ${e.message}`,
-                    });
-                }
-                break;
+            } catch (e) {
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'save_to_file',
+                    content: `Error saving file: ${e.message}`,
+                });
+            }
+        } else if (toolName === 'generate_html_save_to_file') {
+            const {
+                filepath,
+                prompt,
+            } = toolCall.function.arguments;
+
+            // TODO - Start subagent loop with llama3:8b
+            // That loop has to return the final message.
+            messages.push({
+                role: 'tool',
+                tool_call_id: toolCall.id,
+                tool_name: 'generate_html_save_to_file',
+                content: 'html generated and saved to file!',
+            });
         }
     }
 }
@@ -156,13 +200,24 @@ async function handleToolCalls(messages) {
  * @param {string} prompt
  * @param {string} endpoint
  */
-async function startPromptLoop(prompt, endpoint) {
-    // Maybe have to return something else.
+async function startPromptLoop(prompt, endpoint, model, messages) {
     if (!prompt) {
-        return;
+        return '';
+    }
+
+    if (!(model in MODELS)) {
+        return 'Invalid model';
+    }
+
+    if (messages.length === 0) {
+        messages.push({
+            role: 'system',
+            content: MODELS[model].systemMessage,
+        });
     }
 
     let looping = true;
+    let response = '';
 
     // The loop starts with a user prompt.
     messages.push({
@@ -171,7 +226,7 @@ async function startPromptLoop(prompt, endpoint) {
     });
 
     while (looping) {
-        const message = await sendMessages('gemma4:e2b', true, messages, endpoint);
+        const message = await sendMessages(model, messages, endpoint);
 
         switch (message.role) {
             case 'system':
@@ -194,13 +249,15 @@ async function startPromptLoop(prompt, endpoint) {
                         content: message.content,
                     });
                     looping = false;
-                    console.log(message.content);
+                    response = message.content;
                 }
                 break;
             default:
                 break;
         }
     }
+
+    return response;
 }
 
 /** @typedef {'system'|'user'|'assistant'|'tool'} ChatMessageRole */
@@ -226,7 +283,7 @@ async function startPromptLoop(prompt, endpoint) {
  * @property {ChatTool[]?}     tool_calls
  */
 
-async function handleSlashCommand(command, args) {
+async function handleSlashCommand(command, args, model, messages) {
     let running = true;
 
     switch (command) {
@@ -270,7 +327,7 @@ async function handleSlashCommand(command, args) {
         case 'clear':
             messages = [{
                 role: 'system',
-                content: systemMessage,
+                content: MODELS[model].systemMessage,
             }];
             console.log('Session cleared');
             break;
@@ -290,6 +347,8 @@ async function handleSlashCommand(command, args) {
  */
 async function main(endpoint) {
     let running = true;
+    /** @type {ChatMessage[]} */
+    const messages = [];
 
     while (running) {
         const userInput = await multilinePrompt('>>> ');
@@ -298,10 +357,11 @@ async function main(endpoint) {
             const commandLine = userInput.split('/')[1];
             const [command, ...args] = commandLine.split(' ');
             console.log({ command, args });
-            running = await handleSlashCommand(command, args);
+            running = await handleSlashCommand(command, args, 'orchestrator', messages);
         } else {
             // Send prompt.
-            await startPromptLoop(userInput, endpoint);
+            const response = await startPromptLoop(userInput, endpoint, 'orchestrator', messages);
+            console.log(response);
         }
 
         if (running) {

@@ -165,14 +165,15 @@ export async function writeStringToFile(filePath, content, allowedDir) {
  * Validates and serializes an array, then writes it to a JSON file.
  * @param {string} filePath - The full path to the target .json file
  * @param {Array} dataArray - The array to serialize and save
+ * @param {string} allowedDir - The root directory where writes are permitted
  */
-export async function saveJsonArray(filePath, dataArray) {
+export async function saveJsonArray(filePath, dataArray, allowedDir) {
   if (!Array.isArray(dataArray)) {
     throw new TypeError('Expected dataArray to be an Array');
   }
 
   const jsonString = JSON.stringify(dataArray, null, 2);
-  await writeStringToFile(filePath, jsonString);
+  await writeStringToFile(filePath, jsonString, allowedDir);
 }
 
 /**

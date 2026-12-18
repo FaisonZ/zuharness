@@ -74,6 +74,8 @@ const MODELS = {
             'You take and understand requirements, following them to the tee. And you determine creative ways to deliver on those requirements.',
             'You also have a good eye for design and styling, making clean designs that are accessibile and not messy.',
             'Also, you understand WCAG 2.1 and use semantic HTML for optimal accessibility.',
+            'IMPORTANT: DO NOT respond with anything except the HTML for what you are building. If context is needed (and assume it is not), use comments.',
+            '           Also, do not wrap the html in a codeblock (no triple backticks)!',
         ].join("\n"),
     },
 };
@@ -93,8 +95,8 @@ function getSessionPathFromId(id) {
  * @param {ChatMessage[]} messages
  */
 async function saveSession(id, messages) {
-    const sessionPath = getSessionPathFromId(id);
-    await saveJsonArray(sessionPath, messages);
+    const sessionFilePath = getSessionPathFromId(id);
+    await saveJsonArray(sessionFilePath, messages, sessionsPath);
 }
 
 const commands = [
@@ -140,7 +142,7 @@ async function sendMessages(model, messages, endpoint) {
     return data.message;
 }
 
-async function handleToolCalls(messages) {
+async function handleToolCalls(messages, endpoint) {
     const lastMessage = messages[messages.length - 1];
 
     if (!lastMessage.tool_calls) {
@@ -183,15 +185,28 @@ async function handleToolCalls(messages) {
                 filepath,
                 prompt,
             } = toolCall.function.arguments;
+            const response = await startPromptLoop(prompt, endpoint, 'webDev', []);
 
-            // TODO - Start subagent loop with llama3:8b
-            // That loop has to return the final message.
-            messages.push({
-                role: 'tool',
-                tool_call_id: toolCall.id,
-                tool_name: 'generate_html_save_to_file',
-                content: 'html generated and saved to file!',
-            });
+            console.log('WebDev Response:');
+            console.log(response);
+
+            // TODO - validate the html, and start a new prompt loop if invalid
+            try {
+                await writeStringToFile(filepath, response, process.cwd());
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'generate_html_save_to_file',
+                    content: 'html generated and saved to file!',
+                });
+            } catch (e) {
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'generate_html_save_to_file',
+                    content: `Error saving html: ${e.message}`,
+                });
+            }
         }
     }
 }
@@ -241,7 +256,7 @@ async function startPromptLoop(prompt, endpoint, model, messages) {
                         tool_calls: message.tool_calls,
                     });
                     // Handle tool call.
-                    await handleToolCalls(messages);
+                    await handleToolCalls(messages, endpoint);
                 } else {
                     // This is a response to the user and ends the loop.
                     messages.push({

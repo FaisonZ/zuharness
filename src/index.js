@@ -1,6 +1,6 @@
-import { readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+
 import { getSessionIds, multilinePrompt, readJsonFile, saveJsonArray } from './utils-from-ai.js';
 
 const systemMessage = [
@@ -30,7 +30,7 @@ function getSessionPathFromId(id) {
  */
 async function saveSession(id, messages) {
     const sessionPath = getSessionPathFromId(id);
-    saveJsonArray(sessionPath, messages);
+    await saveJsonArray(sessionPath, messages);
 }
 
 /** @type {ChatTool[]} */
@@ -169,90 +169,6 @@ async function startPromptLoop(prompt, endpoint) {
     }
 }
 
-/**
- * @param {string} prompt
- * @param {ChatMessage[]} messages
- * @param {string} endpoint
- */
-async function generateAnswer(prompt, messages, endpoint) {
-    if (prompt) {
-        messages.push({
-            role: 'user',
-            content: prompt,
-        });
-    }
-
-    const opts = {
-        method: 'POST',
-        headers: {
-            'ContentType': 'application/json',
-        },
-        body: JSON.stringify({
-            model: 'gemma4:e2b',
-            messages,
-            stream: false,
-            keep_alive: '0',
-            tools,
-        }),
-    };
-    console.log(opts);
-
-    const res = await fetch(`${endpoint}/api/chat`, opts);
-
-    const data = await res.json();
-
-    console.log(data);
-    const {
-        role,
-        content,
-        tool_calls = [],
-    } = data.message;
-
-    if (tool_calls.length) {
-        messages.push({
-            role,
-            content,
-            tool_calls,
-        });
-
-        console.log(tool_calls);
-        switch (tool_calls[0].function.name) {
-            case 'pwd':
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: tool_calls[0].id,
-                    tool_name: 'pwd',
-                    content: process.cwd(),
-                });
-                break;
-            case 'ls':
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: tool_calls[0].id,
-                    tool_name: 'ls',
-                    content: (await readdir(process.cwd())).join(', '),
-                });
-                break;
-        }
-        await generateAnswer(null, messages, endpoint);
-    } else {
-        messages.push({
-            role,
-            content,
-        });
-
-        console.log(content);
-    }
-
-    Promise.resolve();
-}
-
-/**
- * @typedef {Object} SessionEntry
- * @property {string} prompt
- * @property {string} response
- */
-
 /** @typedef {'system'|'user'|'assistant'|'tool'} ChatMessageRole */
 
 /**
@@ -304,7 +220,7 @@ async function handleSlashCommand(command, args) {
             if (args.length !== 1) {
                 console.log('must specify a session id (you make it up, but try not to overwrite one found in /sessions)');
             } else {
-                await saveJsonArray(getSessionPathFromId(args[0]), messages);
+                await saveSession(args[0], messages);
                 console.log(`saved session ${args[0]}`);
             }
             break;

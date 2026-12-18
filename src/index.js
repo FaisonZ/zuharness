@@ -46,9 +46,22 @@ const tools = [
     {
         type: 'function',
         function: {
-            name: 'ls',
-            description: 'This gets a list of all things inside the current directory. Each item is listed, separated by a comma.',
-            parameters: {},
+            name: 'save_to_file',
+            description: 'This allows you to save content to a file.',
+            parameters: {
+                type: 'object',
+                required: ['filepath', 'content'],
+                properties: {
+                    filepath: {
+                        type: 'string',
+                        description: 'The path for the file that you want to save the content to.',
+                    },
+                    content: {
+                        type: 'string',
+                        description: 'The content that you want to save to the file.',
+                    },
+                },
+            },
         },
     },
 ];
@@ -96,7 +109,7 @@ async function sendMessages(model, sendTools, messages, endpoint) {
     return data.message;
 }
 
-async function handleToolCalls(messages, endpoint) {
+async function handleToolCalls(messages) {
     const lastMessage = messages[messages.length - 1];
 
     if (!lastMessage.tool_calls) {
@@ -105,15 +118,22 @@ async function handleToolCalls(messages, endpoint) {
 
     for (const toolCall of lastMessage.tool_calls) {
         switch (toolCall.function.name){
-        case 'pwd':
-            const toolMessage = {
-                role: 'tool',
-                tool_call_id: toolCall.id,
-                tool_name: 'pwd',
-                content: process.cwd(),
-            };
-            messages.push(toolMessage);
-            break;
+            case 'pwd':
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'pwd',
+                    content: process.cwd(),
+                });
+                break;
+            case 'save_to_file':
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'save_to_file',
+                    content: 'Content saved to file',
+                });
+                break;
         }
     }
 }
@@ -152,7 +172,7 @@ async function startPromptLoop(prompt, endpoint) {
                         tool_calls: message.tool_calls,
                     });
                     // Handle tool call.
-                    await handleToolCalls(messages, endpoint);
+                    await handleToolCalls(messages);
                 } else {
                     // This is a response to the user and ends the loop.
                     messages.push({
@@ -267,7 +287,6 @@ async function main(endpoint) {
             running = await handleSlashCommand(command, args);
         } else {
             // Send prompt.
-            // await generateAnswer(userInput, messages, endpoint);
             await startPromptLoop(userInput, endpoint);
         }
 

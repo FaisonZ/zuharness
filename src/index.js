@@ -1,6 +1,37 @@
 import { readdir } from 'node:fs/promises';
-import readline from 'node:readline';
-const systemMessage = 'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies. Do not talk overly long, if a prompt is best answered with a few words, use no more than a few sentences.';
+import os from 'node:os';
+import path from 'node:path';
+import { getSessionIds, multilinePrompt, readJsonFile, saveJsonArray } from './utils-from-ai.js';
+
+const systemMessage = [
+    'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies.',
+    'Do not talk overly long, if a prompt is best answered with a few words, use no more than a few sentences.'
+].join("\n");
+
+const appDataPath = path.join(os.homedir(), '.local', 'share', 'zuharness');
+const sessionsPath = path.join(appDataPath, 'sessions');
+
+/** @type {ChatMessage[]} */
+let messages = [{
+    role: 'system',
+    content: systemMessage,
+}];
+
+/**
+ * @param {string} id
+ */
+function getSessionPathFromId(id) {
+    return path.join(sessionsPath, `session-${id}.json`);
+}
+
+/**
+ * @param {string} id
+ * @param {ChatMessage[]} messages
+ */
+async function saveSession(id, messages) {
+    const sessionPath = getSessionPathFromId(id);
+    saveJsonArray(sessionPath, messages);
+}
 
 /** @type {ChatTool[]} */
 const tools = [
@@ -27,99 +58,115 @@ const commands = [
     '  /exit, /quit    Exit',
     '  /?, /help       Show available harness commands',
     '  /session        Shows the full session',
+    '  /sessions       Shows the list of saved sessions',
+    '  /resume [id]    Resumes the specified session',
+    '  /save [id]      Saves the current session as the specified id',
     '  /clear          Clears the session',
     '  /rewind         Removes the previous context item from the context',
     '',
     'use meta + enter to add another line',
 ].join("\n");
 
+async function sendMessages(model, sendTools, messages, endpoint) {
+    const body = {
+        model,
+        messages,
+        stream: false,
+        keep_alive: '0',
+    };
+
+    if (sendTools) {
+        body.tools = tools;
+    }
+
+    const opts = {
+        method: 'POST',
+        headers: {
+            'ContentType': 'application/json',
+        },
+        body: JSON.stringify(body),
+    };
+
+    console.log(opts);
+
+    const res = await fetch(`${endpoint}/api/chat`, opts);
+
+    const data = await res.json();
+
+    return data.message;
+}
+
+async function handleToolCalls(messages, endpoint) {
+    const lastMessage = messages[messages.length - 1];
+
+    if (!lastMessage.tool_calls) {
+        return;
+    }
+
+    for (const toolCall of lastMessage.tool_calls) {
+        switch (toolCall.function.name){
+        case 'pwd':
+            const toolMessage = {
+                role: 'tool',
+                tool_call_id: toolCall.id,
+                tool_name: 'pwd',
+                content: process.cwd(),
+            };
+            messages.push(toolMessage);
+            break;
+        }
+    }
+}
+
 /**
- * NOTE: This is the on thing I had Google's free AI generate. I only want to
- *       explore building with AI, not making a text input that allows multiple
- *       lines.
- * @param {string} promptText;
- * @returns {Promise<string>}
+ * @param {string} prompt
+ * @param {string} endpoint
  */
-function multilinePrompt(promptText = '>>> ') {
-    return new Promise((resolve) => {
-        const lines = [''];
-        let currentLine = 0;
+async function startPromptLoop(prompt, endpoint) {
+    // Maybe have to return something else.
+    if (!prompt) {
+        return;
+    }
 
-        // Enable raw mode to capture individual keypresses
-        process.stdin.setRawMode(true);
-        process.stdin.resume();
-        readline.emitKeypressEvents(process.stdin);
+    let looping = true;
 
-        // Enable Kitty keyboard protocol for Shift+Enter support in modern terminals
-        process.stdout.write('\x1b[>1u');
-        process.stdout.write(promptText);
-
-        const cleanup = () => {
-            // Disable Kitty keyboard protocol and restore normal terminal mode
-            process.stdout.write('\x1b[<u');
-            process.stdin.setRawMode(false);
-            process.stdin.pause();
-            process.stdin.removeListener('keypress', onKeypress);
-        };
-
-        const onKeypress = (str, key) => {
-            // 1. Handle Ctrl+C to exit cleanly
-            if (key && key.ctrl && key.name === 'c') {
-                cleanup();
-                process.stdout.write('\n');
-                process.exit(0);
-            }
-
-            // 2. Check for Newline triggers:
-            // - Shift+Enter (modern terminals via Kitty protocol: key.shift && key.name === 'return')
-            // - Alt/Option+Enter (key.meta && key.name === 'return')
-            // - Ctrl+J (standard Unix newline fallback: key.ctrl && key.name === 'j')
-            const isNewlineTrigger =
-                (key && key.name === 'return' && (key.shift || key.meta)) ||
-                (key && key.ctrl && key.name === 'j');
-
-            if (isNewlineTrigger) {
-                currentLine++;
-                lines.push('');
-                // Move to new line and indent to match prompt width
-                process.stdout.write('\n' + ' '.repeat(promptText.length));
-                return;
-            }
-
-            // 3. Submit on plain Enter
-            if (key && (key.name === 'return' || key.name === 'enter')) {
-                cleanup();
-                process.stdout.write('\n');
-                resolve(lines.join('\n'));
-                return;
-            }
-
-            // 4. Handle Backspace
-            if (key && key.name === 'backspace') {
-                if (lines[currentLine].length > 0) {
-                    lines[currentLine] = lines[currentLine].slice(0, -1);
-                    // Move cursor left, print space to erase, move cursor left again
-                    process.stdout.write('\b \b');
-                } else if (currentLine > 0) {
-                    // Move back up to the previous line if current line is empty
-                    lines.pop();
-                    currentLine--;
-                    const prevLineLength = promptText.length + lines[currentLine].length;
-                    // Move cursor up 1 line (\x1b[1A) and set horizontal column (\x1b[<col>G)
-                    process.stdout.write(`\x1b[1A\x1b[${prevLineLength + 1}G`);
-                }
-                return;
-            }
-
-            // 5. Handle standard printable characters
-            if (str && !key.ctrl && !key.meta) {
-                lines[currentLine] += str;
-                process.stdout.write(str);
-            }
-        };
-
-        process.stdin.on('keypress', onKeypress);
+    // The loop starts with a user prompt.
+    messages.push({
+        role: 'user',
+        content: prompt,
     });
+
+    while (looping) {
+        const message = await sendMessages('gemma4:e2b', true, messages, endpoint);
+
+        switch (message.role) {
+            case 'system':
+            case 'user':
+                // Shouldn't happen, we only send system and user messages.
+                break;
+            case 'assistant':
+                if (message.tool_calls && message.tool_calls.length) {
+                    messages.push({
+                        role: message.role,
+                        content: message.content,
+                        tool_calls: message.tool_calls,
+                    });
+                    // Handle tool call.
+                    await handleToolCalls(messages, endpoint);
+                } else {
+                    // This is a response to the user and ends the loop.
+                    messages.push({
+                        role: message.role,
+                        content: message.content,
+                    });
+                    looping = false;
+                    console.log(message.content);
+                }
+                break;
+            default:
+                break;
+        }
+    }
 }
 
 /**
@@ -229,59 +276,86 @@ async function generateAnswer(prompt, messages, endpoint) {
  * @property {ChatTool[]?}     tool_calls
  */
 
+async function handleSlashCommand(command, args) {
+    let running = true;
+
+    switch (command) {
+        case 'quit':
+        case 'exit':
+            running = false;
+            break;
+        case 'help':
+        case '?':
+            console.log(commands);
+            break;
+        case 'sessions':
+            const sessionIds = await getSessionIds(sessionsPath);
+            console.log(`Session Ids:\n${sessionIds.join("\n")}`);
+            break;
+        case 'session':
+            console.log("Session info:");
+            if (messages.length) {
+                console.log('TODO');
+            } else {
+                console.log('  empty');
+            }
+            break;
+        case 'save':
+            if (args.length !== 1) {
+                console.log('must specify a session id (you make it up, but try not to overwrite one found in /sessions)');
+            } else {
+                await saveJsonArray(getSessionPathFromId(args[0]), messages);
+                console.log(`saved session ${args[0]}`);
+            }
+            break;
+        case 'resume':
+            if (args.length !== 1) {
+                console.log('Must specify the session id to resume (try using /sessions first)');
+            } else {
+                let msgs = await readJsonFile(getSessionPathFromId(args[0]));
+                messages = [...msgs];
+                console.log(`resuming session ${args[0]}`);
+            }
+            break;
+        case 'clear':
+            messages = [{
+                role: 'system',
+                content: systemMessage,
+            }];
+            console.log('Session cleared');
+            break;
+        case 'rewind':
+            console.log('TODO');
+            break;
+        default:
+            console.log('ERROR: Unknown command');
+            break;
+    }
+
+    return running;
+}
+
 /**
  * @param {string} endpoint
  */
 async function main(endpoint) {
-    /** @type {ChatMessage[]} */
-    let messages = [{
-        role: 'system',
-        content: systemMessage,
-    }];
-    let looping = true;
+    let running = true;
 
-    while (looping) {
+    while (running) {
         const userInput = await multilinePrompt('>>> ');
 
         if (userInput.charAt(0) === '/') {
-            const command = userInput.split('/')[1];
-            switch (command) {
-                case 'quit':
-                case 'exit':
-                    looping = false;
-                    break;
-                case 'help':
-                case '?':
-                    console.log(commands);
-                    break;
-                case 'session':
-                    console.log("Session info:");
-                    if (messages.length) {
-                        console.log('TODO');
-                    } else {
-                        console.log('  empty');
-                    }
-                    break;
-                case 'clear':
-                    messages = [{
-                        role: 'system',
-                        content: systemMessage,
-                    }];
-                    console.log('Session cleared');
-                    break;
-                case 'rewind':
-                    console.log('TODO');
-                    break;
-                default:
-                    console.log('ERROR: Unknown command');
-                    break;
-            }
+            const commandLine = userInput.split('/')[1];
+            const [command, ...args] = commandLine.split(' ');
+            console.log({ command, args });
+            running = await handleSlashCommand(command, args);
         } else {
             // Send prompt.
-            await generateAnswer(userInput, messages, endpoint);
+            // await generateAnswer(userInput, messages, endpoint);
+            await startPromptLoop(userInput, endpoint);
         }
 
-        if (looping) {
+        if (running) {
             console.log('');
         }
     }

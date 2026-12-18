@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
-import { getSessionIds, multilinePrompt, readJsonFile, saveJsonArray } from './utils-from-ai.js';
+import { getSessionIds, multilinePrompt, readJsonFile, saveJsonArray, writeStringToFile } from './utils-from-ai.js';
 
 const systemMessage = [
     'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies.',
@@ -127,12 +127,26 @@ async function handleToolCalls(messages) {
                 });
                 break;
             case 'save_to_file':
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'save_to_file',
-                    content: 'Content saved to file',
-                });
+                const {
+                    filepath,
+                    content,
+                } = toolCall.function.arguments;
+                try {
+                    await writeStringToFile(filepath, content, process.cwd());
+                    messages.push({
+                        role: 'tool',
+                        tool_call_id: toolCall.id,
+                        tool_name: 'save_to_file',
+                        content: 'Content saved to file',
+                    });
+                } catch(e) {
+                    messages.push({
+                        role: 'tool',
+                        tool_call_id: toolCall.id,
+                        tool_name: 'save_to_file',
+                        content: `Error saving file: ${e.message}`,
+                    });
+                }
                 break;
         }
     }

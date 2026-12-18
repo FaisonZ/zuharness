@@ -3,6 +3,25 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 /**
+ * Checks whether a file path is located strictly inside a given directory path
+ * (either directly inside or in a nested subdirectory).
+ * @param {string} filePath - The file path to check
+ * @param {string} dirPath - The allowed parent directory path
+ * @returns {boolean} True if filePath is inside dirPath, false otherwise
+ */
+export function isFileInDirectory(filePath, dirPath) {
+  const resolvedDir = path.resolve(dirPath);
+  const resolvedFile = path.resolve(filePath);
+  const relative = path.relative(resolvedDir, resolvedFile);
+
+  return (
+    relative !== '' &&
+    !relative.startsWith('..') &&
+    !path.isAbsolute(relative)
+  );
+}
+
+/**
  * NOTE: This is the on thing I had Google's free AI generate. I only want to
  *       explore building with AI, not making a text input that allows multiple
  *       lines.
@@ -126,11 +145,17 @@ export async function getSessionIds(dirPath) {
 }
 
 /**
- * Ensures the parent directory exists and writes string content to a file.
- * @param {string} filePath - The full path to the target file
+ * Validates that filePath is inside allowedDir, creates parent directories,
+ * and writes string content to the file.
+ * @param {string} filePath - The target file path
  * @param {string} content - The string content to write
+ * @param {string} allowedDir - The root directory where writes are permitted
  */
-export async function writeStringToFile(filePath, content) {
+export async function writeStringToFile(filePath, content, allowedDir) {
+  if (!isFileInDirectory(filePath, allowedDir)) {
+    throw new Error(`Security error: "${filePath}" is outside the allowed directory "${allowedDir}"`);
+  }
+
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(filePath, content, 'utf8');

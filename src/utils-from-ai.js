@@ -126,8 +126,18 @@ export async function getSessionIds(dirPath) {
 }
 
 /**
- * Writes an array (or object) to a JSON file, creating parent directories if needed.
- * NOTE: This function was from AI also. I just want to be able to save and load the session.
+ * Ensures the parent directory exists and writes string content to a file.
+ * @param {string} filePath - The full path to the target file
+ * @param {string} content - The string content to write
+ */
+export async function writeStringToFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(filePath, content, 'utf8');
+}
+
+/**
+ * Validates and serializes an array, then writes it to a JSON file.
  * @param {string} filePath - The full path to the target .json file
  * @param {Array} dataArray - The array to serialize and save
  */
@@ -136,15 +146,8 @@ export async function saveJsonArray(filePath, dataArray) {
     throw new TypeError('Expected dataArray to be an Array');
   }
 
-  // Ensure the parent directory exists before writing
-  const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true });
-
-  // Convert the array to a pretty-printed JSON string (2-space indentation)
   const jsonString = JSON.stringify(dataArray, null, 2);
-
-  // Write the string to the file (creates or overwrites it)
-  await fs.writeFile(filePath, jsonString, 'utf8');
+  await writeStringToFile(filePath, jsonString);
 }
 
 /**

@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 
-import { getSessionIds, multilinePrompt, readJsonFile, saveJsonArray, writeStringToFile } from './utils-from-ai.js';
+import { getSessionIds, multilinePrompt, readFile, readJsonFile, saveJsonArray, validateFullHtml, writeStringToFile } from './utils-from-ai.js';
 
 /** @type {ChatTool[]} */
 const tools = [
@@ -38,7 +38,7 @@ const tools = [
         type: 'function',
         function: {
             name: 'generate_html_save_to_file',
-            description: 'This is used to create html and save it to a file.',
+            description: 'This is used to create html and save it to a file. It can only be used to create one html page. If you need to make multiple, make one tool call for each page.',
             parameters: {
                 type: 'object',
                 required: ['filepath', 'prompt'],
@@ -50,6 +50,27 @@ const tools = [
                     prompt: {
                         type: 'string',
                         description: 'The instructions and requirements for the html to generate. Do not include the filepath or filename in this.',
+                    },
+                },
+            },
+        },
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'update_html_file',
+            description: 'This is used to make updates and changes to an html file. If you get feedback on an html file, this is the tool to use to update it.',
+            parameters: {
+                type: 'object',
+                required: ['filepath', 'prompt'],
+                properties: {
+                    filepath: {
+                        type: 'string',
+                        description: 'The path for the html file that needs updating.',
+                    },
+                    prompt: {
+                        type: 'string',
+                        description: 'The instructions and requirements for the html file updates. Do not include the filepath or filename in this.',
                     },
                 },
             },
@@ -71,11 +92,15 @@ const MODELS = {
         sendTools: false,
         systemMessage: [
             'You are a web developer who prides himself in handcrafting html and styling with tailwind classes.',
-            'You take and understand requirements, following them to the tee. And you determine creative ways to deliver on those requirements.',
+            'You take requirements and follow them to the tee. You determine creative ways to deliver on those requirements.',
             'You also have a good eye for design and styling, making clean designs that are accessibile and not messy.',
             'Also, you understand WCAG 2.1 and use semantic HTML for optimal accessibility.',
-            'IMPORTANT: DO NOT respond with anything except the HTML for what you are building. If context is needed (and assume it is not), use comments.',
-            '           Also, do not wrap the html in a codeblock (no triple backticks)!',
+            'Always build full html pages, including the doctype and the root html tag.',
+            'Do not respond with anything except the HTML for the html page.',
+            'If any context is needed, include them as comments.',
+            'Do not wrap the html in a codeblock.',
+            '',
+            'You can include the tailwind css on the page using this CDN link: https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css',
         ].join("\n"),
     },
 };
@@ -185,7 +210,36 @@ async function handleToolCalls(messages, endpoint) {
                 filepath,
                 prompt,
             } = toolCall.function.arguments;
-            const response = await startPromptLoop(prompt, endpoint, 'webDev', []);
+            const [response, ok] = await startPromptLoop(prompt, endpoint, 'webDev', [], 3, async (r, messages) => {
+                const { valid, errors } = await validateFullHtml(r);
+
+                if (valid) {
+                    return true;
+                }
+
+                messages.push({
+                    role: 'user',
+                    content: [
+                        'There are errors with the HTML that you returned.',
+                        'Please make sure you return the full HTML and not just a fragment.',
+                        'Do not wrap the html with markdown backticks.',
+                        'And see all the specific errors below:',
+                        ...errors
+                    ].join("\n"),
+                })
+
+                return false;
+            });
+
+            if (!ok) {
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'generate_html_save_to_file',
+                    content: `Error generating html`,
+                });
+                return;
+            }
 
             console.log('WebDev Response:');
             console.log(response);
@@ -207,6 +261,74 @@ async function handleToolCalls(messages, endpoint) {
                     content: `Error saving html: ${e.message}`,
                 });
             }
+        } else if (toolName === 'update_html_file') {
+            const {
+                filepath,
+                prompt,
+            } = toolCall.function.arguments;
+            const html = await readFile(filepath, process.cwd());
+
+            const fullPrompt = [
+                prompt,
+                '',
+                'Below is the HTML you need to update:',
+                '',
+                '```html',
+                html,
+                '```',
+            ].join("\n");
+
+            const [response, ok] = await startPromptLoop(fullPrompt, endpoint, 'webDev', [], 3, async (r, messages) => {
+                const { valid, errors } = await validateFullHtml(r);
+
+                if (valid) {
+                    return true;
+                }
+
+                messages.push({
+                    role: 'user',
+                    content: [
+                        'There are errors with the HTML that you returned.',
+                        'Please make sure you return the full HTML and not just a fragment.',
+                        'Do not wrap the html with markdown backticks.',
+                        'And see all the specific errors below:',
+                        ...errors
+                    ].join("\n"),
+                })
+
+                return false;
+            });
+
+            if (!ok) {
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'update_html_file',
+                    content: `Error generating html`,
+                });
+                return;
+            }
+
+            console.log('WebDev Response:');
+            console.log(response);
+
+            // TODO - validate the html, and start a new prompt loop if invalid
+            try {
+                await writeStringToFile(filepath, response, process.cwd());
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'update_html_file',
+                    content: 'html generated and saved to file!',
+                });
+            } catch (e) {
+                messages.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    tool_name: 'update_html_file',
+                    content: `Error saving html: ${e.message}`,
+                });
+            }
         }
     }
 }
@@ -215,7 +337,7 @@ async function handleToolCalls(messages, endpoint) {
  * @param {string} prompt
  * @param {string} endpoint
  */
-async function startPromptLoop(prompt, endpoint, model, messages) {
+async function startPromptLoop(prompt, endpoint, model, messages, maxErrors, validateCB) {
     if (!prompt) {
         return '';
     }
@@ -232,6 +354,8 @@ async function startPromptLoop(prompt, endpoint, model, messages) {
     }
 
     let looping = true;
+    let failCount = 0;
+    let ok = true;
     let response = '';
 
     // The loop starts with a user prompt.
@@ -263,8 +387,23 @@ async function startPromptLoop(prompt, endpoint, model, messages) {
                         role: message.role,
                         content: message.content,
                     });
-                    looping = false;
                     response = message.content;
+
+                    if (validateCB) {
+                        const valid = await validateCB(response, messages);
+                        looping = !valid;
+
+                        if (!valid) {
+                            failCount += 1;
+                        }
+
+                        if (failCount >= maxErrors) {
+                            looping = false;
+                            ok = false;
+                        }
+                    } else {
+                        looping = false;
+                    }
                 }
                 break;
             default:
@@ -272,7 +411,7 @@ async function startPromptLoop(prompt, endpoint, model, messages) {
         }
     }
 
-    return response;
+    return [response, ok];
 }
 
 /** @typedef {'system'|'user'|'assistant'|'tool'} ChatMessageRole */
@@ -334,7 +473,7 @@ async function handleSlashCommand(command, args, model, messages) {
             if (args.length !== 1) {
                 console.log('Must specify the session id to resume (try using /sessions first)');
             } else {
-                let msgs = await readJsonFile(getSessionPathFromId(args[0]));
+                let msgs = await readJsonFile(getSessionPathFromId(args[0]), sessionsPath);
                 messages = [...msgs];
                 console.log(`resuming session ${args[0]}`);
             }
@@ -375,7 +514,7 @@ async function main(endpoint) {
             running = await handleSlashCommand(command, args, 'orchestrator', messages);
         } else {
             // Send prompt.
-            const response = await startPromptLoop(userInput, endpoint, 'orchestrator', messages);
+            const [response] = await startPromptLoop(userInput, endpoint, 'orchestrator', messages);
             console.log(response);
         }
 

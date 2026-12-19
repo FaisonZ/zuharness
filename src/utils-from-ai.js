@@ -1,6 +1,7 @@
 import readline from 'node:readline';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { HtmlValidate } from "html-validate";
 
 /**
  * Checks whether a file path is located strictly inside a given directory path
@@ -10,15 +11,15 @@ import path from 'node:path';
  * @returns {boolean} True if filePath is inside dirPath, false otherwise
  */
 export function isFileInDirectory(filePath, dirPath) {
-  const resolvedDir = path.resolve(dirPath);
-  const resolvedFile = path.resolve(filePath);
-  const relative = path.relative(resolvedDir, resolvedFile);
+    const resolvedDir = path.resolve(dirPath);
+    const resolvedFile = path.resolve(filePath);
+    const relative = path.relative(resolvedDir, resolvedFile);
 
-  return (
-    relative !== '' &&
-    !relative.startsWith('..') &&
-    !path.isAbsolute(relative)
-  );
+    return (
+        relative !== '' &&
+        !relative.startsWith('..') &&
+        !path.isAbsolute(relative)
+    );
 }
 
 /**
@@ -152,13 +153,13 @@ export async function getSessionIds(dirPath) {
  * @param {string} allowedDir - The root directory where writes are permitted
  */
 export async function writeStringToFile(filePath, content, allowedDir) {
-  if (!isFileInDirectory(filePath, allowedDir)) {
-    throw new Error(`Security error: "${filePath}" is outside the allowed directory "${allowedDir}"`);
-  }
+    if (!isFileInDirectory(filePath, allowedDir)) {
+        throw new Error(`Security error: "${filePath}" is outside the allowed directory "${allowedDir}"`);
+    }
 
-  const dir = path.dirname(filePath);
-  await fs.mkdir(dir, { recursive: true });
-  await fs.writeFile(filePath, content, 'utf8');
+    const dir = path.dirname(filePath);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(filePath, content, 'utf8');
 }
 
 /**
@@ -168,28 +169,69 @@ export async function writeStringToFile(filePath, content, allowedDir) {
  * @param {string} allowedDir - The root directory where writes are permitted
  */
 export async function saveJsonArray(filePath, dataArray, allowedDir) {
-  if (!Array.isArray(dataArray)) {
-    throw new TypeError('Expected dataArray to be an Array');
-  }
+    if (!Array.isArray(dataArray)) {
+        throw new TypeError('Expected dataArray to be an Array');
+    }
 
-  const jsonString = JSON.stringify(dataArray, null, 2);
-  await writeStringToFile(filePath, jsonString, allowedDir);
+    const jsonString = JSON.stringify(dataArray, null, 2);
+    await writeStringToFile(filePath, jsonString, allowedDir);
+}
+
+/**
+ * Reads a text file from disk and returns its string contents.
+ * @param {string} filePath - The full path to the target file
+ * @param {string} allowedDir - The root directory where reads are permitted
+ * @returns {Promise<string>} The raw UTF-8 file contents
+ */
+export async function readFile(filePath, allowedDir) {
+    if (!isFileInDirectory(filePath, allowedDir)) {
+        throw new Error(`Security error: "${filePath}" is outside the allowed directory "${allowedDir}"`);
+    }
+
+    return await fs.readFile(filePath, 'utf8');
 }
 
 /**
  * Reads a JSON file from disk and parses its contents into an object or array.
  * @param {string} filePath - The full path to the target .json file
+ * @param {string} allowedDir - The root directory where reads are permitted
  * @returns {Promise<any>} The parsed JavaScript object or array
  */
-export async function readJsonFile(filePath) {
-  try {
-    const fileContent = await fs.readFile(filePath, 'utf8');
-    return JSON.parse(fileContent);
-  } catch (error) {
-    // Provide clearer context if the JSON itself is malformed
-    if (error instanceof SyntaxError) {
-      throw new Error(`Invalid JSON syntax in file "${filePath}": ${error.message}`);
+export async function readJsonFile(filePath, allowedDir) {
+    const fileContent = await readFile(filePath, allowedDir);
+
+    try {
+        return JSON.parse(fileContent);
+    } catch (error) {
+        // Provide clearer context if the JSON itself is malformed
+        if (error instanceof SyntaxError) {
+            throw new Error(`Invalid JSON syntax in file "${filePath}": ${error.message}`);
+        }
+        throw error;
     }
-    throw error;
-  }
+}
+
+const htmlvalidate = new HtmlValidate({
+    extends: [
+        "html-validate:standard", // Core HTML5 syntax, nesting, and tag rules
+        "html-validate:document", // Enforces <!DOCTYPE html>, <html>, <head>, <title>, and <body>
+    ],
+    rules: {
+        "require-sri": "off",
+    },
+});
+
+export async function validateFullHtml(htmlString) {
+    const report = await htmlvalidate.validateString(htmlString);
+
+    if (report.valid) {
+        return { valid: true, errors: [] };
+    }
+
+    return {
+        valid: false,
+        errors: report.results[0].messages.map(
+            (msg) => `Line ${msg.line}:${msg.column} - ${msg.message} (${msg.ruleId})`
+        ),
+    };
 }

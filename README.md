@@ -10,10 +10,28 @@ why I decided to try making it myself.
 
 ## Goals
 
+### V4 Goals
+
+Improve performance!
+
+### V3.1 Goals
+
+At this point, things are slow. I did some more AI research and decided to use
+different models for the orchestrator and coder (qwen3.5:4b and qwen2.5-coder:7b).
+But that mostly made the results better, not faster. So now I begin coming up with
+ideas for making things better and bounced it off of google's free AI to refine
+the idea.
+
+But before that, I wanted to make sure I had a way to prove that my changes worked.
+So then I implemented telemetry (with help from Google's AI) and a benchmark runner.
+
+- [x] Add telemetry for command execution and prompting.
+- [x] Implement a benchmark runner that saves benchmark traces to separate files.
+
 ### V3 Goals
 
 This stage began because I wanted to have llama3:8b create a basic blog post page
-(html and tailwind classes). When I swapped to that model and gave a short promnpt,
+(html and tailwind classes). When I swapped to that model and gave a short prompt,
 I got an error saying the model doesn't support tools.
 
 So now my goal is to make a setup where I prompt gemma4:e2b (which supports tools),
@@ -21,7 +39,7 @@ gemma4 would then prompt llama3, llama3 would generate the html, and then gemma4
 would save it to a file (I refined this idea better later). So this is a multi-agent workflow.
 
 
-- [ ] Refactor my prompt sending code to work more like a loop.
+- [x] Refactor my prompt sending code to work more like a loop.
   - I'm calling this a **prompt loop** for now, meaning a user prompt triggers a loop which doesn't end until the prompt is answered.
   - Here's an example. For this example, a loop can occur when the harness validates the html returned by llama3:
     - Prompt loop starts when I say "Create a basic home page with x details".
@@ -32,11 +50,11 @@ would save it to a file (I refined this idea better later). So this is a multi-a
     - When valid, the harness saves to the filepath provided by gemma4 earlier
     - When saved, the harness sends a tool message to gemma4 saying that it's generated and saved
     - Then gemma4 sends a message to the user, which ends the loop
-- [ ] Make a way for gemma4 to get llama3 to make html
+- [x] Make a way for gemma4 to get llama3 to make html
   - [x] Determine how to do this
     - Going to make a tool that the harness understands means "have llama3 make the file, and then save to file at path
-  - [ ] Create the tool
-  - [ ] Add harness code to handle the tool call and respond to gemma4
+  - [x] Create the tool
+  - [x] Add harness code to handle the tool call and respond to gemma4
     - Must have html validation and reprompt llama3 to fix it if not valid
 - [ ] Finish some session context stuff
   - [ ] Allow removing most recent prompt loop from session history

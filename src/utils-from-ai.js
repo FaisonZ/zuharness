@@ -235,3 +235,10 @@ export async function validateFullHtml(htmlString) {
         ),
     };
 }
+
+export function stripMarkdownCodeBackticks(raw) {
+    return raw.trim()
+        .replace(/^```(?:html)?\s*\n?/i, "")
+        .replace(/\n?```\s*$/, "")
+        .trim();
+}

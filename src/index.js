@@ -1,7 +1,8 @@
 import os from 'node:os';
 import path from 'node:path';
 
-import { getSessionIds, multilinePrompt, readFile, readJsonFile, saveJsonArray, validateFullHtml, writeStringToFile } from './utils-from-ai.js';
+import { getSessionIds, multilinePrompt, readFile, readJsonFile, saveJsonArray, stripMarkdownCodeBackticks, validateFullHtml, writeStringToFile } from './utils-from-ai.js';
+import { runTrace, storage, withSpan } from './telemetry-from-ai.js';
 
 /** @type {ChatTool[]} */
 const tools = [
@@ -80,18 +81,25 @@ const tools = [
 
 const MODELS = {
     orchestrator: {
-        model: 'gemma4:e2b',
+        model: 'qwen3.5:4b',
+        options: {
+            num_ctx: 8192,
+        },
         sendTools: true,
         systemMessage: [
-            'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies.',
-            'Do not talk overly long, if a prompt is best answered with a few words, use no more than a few sentences.'
+            'You are a planner and a delegator. You take time to understand what is being asked.',
+            'You determine if something should be tackled in one go, or as smaller tasks.',
+            'Do not talk overly long. If a prompt is best answered with a few words, then use no more than a few sentences.',
         ].join("\n"),
     },
     webDev: {
-        model: 'llama3:8b',
+        model: 'qwen2.5-coder:7b',
+        options: {
+            num_ctx: 6144,
+        },
         sendTools: false,
         systemMessage: [
-            'You are a web developer who prides himself in handcrafting html and styling with tailwind classes.',
+            'You are a web developer who prides himself in handcrafting html pages. You only style with tailwind classes, never write your own css!',
             'You take requirements and follow them to the tee. You determine creative ways to deliver on those requirements.',
             'You also have a good eye for design and styling, making clean designs that are accessibile and not messy.',
             'Also, you understand WCAG 2.1 and use semantic HTML for optimal accessibility.',
@@ -101,6 +109,17 @@ const MODELS = {
             'Do not wrap the html in a codeblock.',
             '',
             'You can include the tailwind css on the page using this CDN link: https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css',
+        ].join("\n"),
+    },
+    french: {
+        model: 'gemma4:e2b',
+        options: {
+            num_ctx: 8192,
+        },
+        sendTools: true,
+        systemMessage: [
+            'You are a fancy french person who is fluent in english but still talks with fancy french person tendencies.',
+            'Do not talk overly long, if a prompt is best answered with a few words, use no more than a few sentences.'
         ].join("\n"),
     },
 };
@@ -138,36 +157,112 @@ const commands = [
     'use meta + enter to add another line',
 ].join("\n");
 
-async function sendMessages(model, messages, endpoint) {
-    const body = {
-        model: MODELS[model].model,
-        messages,
-        stream: false,
-        keep_alive: '0',
-    };
-
-    if (MODELS[model].sendTools) {
-        body.tools = tools;
-    }
-
-    const opts = {
-        method: 'POST',
-        headers: {
-            'ContentType': 'application/json',
+async function sendMessages(role, messages, endpoint, options = {}) {
+    return await withSpan(
+        `chat ${MODELS[role].model}`,
+        {
+            'gen_ai.operation.name': 'chat',
+            'gen_ai.provider.name': 'ollama',
+            'gen_ai.request.model': MODELS[role].model,
+            'zuharness.llm_role': role,
+            ...(options.spanAttributes || {}),
         },
-        body: JSON.stringify(body),
-    };
+        async (span) => {
+            const body = {
+                model: MODELS[role].model,
+                messages,
+                stream: false,
+                keep_alive: '0',
+                options: MODELS[role].options || {},
+            };
 
-    console.log(opts);
+            if (MODELS[role].sendTools) {
+                body.tools = tools;
+            }
 
-    const res = await fetch(`${endpoint}/api/chat`, opts);
+            Object.assign(body.options, options.modelOptions);
+            console.log(body.options);
 
-    const data = await res.json();
+            const opts = {
+                method: 'POST',
+                headers: {
+                    'ContentType': 'application/json',
+                },
+                body: JSON.stringify(body),
+            };
 
-    return data.message;
+            console.log(opts);
+
+            const res = await fetch(`${endpoint}/api/chat`, opts);
+
+            if (!res.ok) {
+                throw new Error(`Ollama HTTP ${res.status}: ${await res.text()}`);
+            }
+
+            const data = await res.json();
+
+            // NOTE: All this telemetry code was written by AI.
+            //       But I worked with AI and understand the code.
+            //       I just couldn't be asked to write it myself when I want to write AI code.
+
+            // Extract raw counts & convert nanoseconds -> milliseconds
+            const inputTokens = data.prompt_eval_count ?? 0;
+            const cachedTokens = data.prompt_eval_cached_count ?? 0;
+            const uncachedTokens = Math.max(0, inputTokens - cachedTokens);
+            const outputTokens = data.eval_count ?? 0;
+
+            const totalMs = (data.total_duration ?? 0) / 1e6;
+            const loadMs = (data.load_duration ?? 0) / 1e6;
+            const promptEvalMs = (data.prompt_eval_duration ?? 0) / 1e6;
+            const evalMs = (data.eval_duration ?? 0) / 1e6;
+
+            // Populate span attributes
+            Object.assign(span.attributes, {
+                // Standard OTel GenAI Request & Response
+                'gen_ai.response.model': data.model,
+                'gen_ai.response.finish_reasons': data.done_reason ? [data.done_reason] : [],
+                'gen_ai.output.type': body.format ? 'json' : 'text',
+                ...(body.options.temperature !== undefined && { 'gen_ai.request.temperature': body.options.temperature }),
+                ...(body.options.seed !== undefined && { 'gen_ai.request.seed': body.options.seed }),
+                ...(body.options.num_predict !== undefined && { 'gen_ai.request.max_tokens': body.options.num_predict }),
+
+                // Standard OTel Token Usage
+                'gen_ai.usage.input_tokens': inputTokens,
+                'gen_ai.usage.cache_read.input_tokens': cachedTokens,
+                'gen_ai.usage.output_tokens': outputTokens,
+
+                // Ollama Breakdown & Speeds
+                'ollama.total_duration_ms': Math.round(totalMs),
+                'ollama.load_duration_ms': Math.round(loadMs),
+                'ollama.prompt_eval_duration_ms': Math.round(promptEvalMs),
+                'ollama.eval_duration_ms': Math.round(evalMs),
+                'ollama.overhead_duration_ms': Math.max(0, Math.round(totalMs - (loadMs + promptEvalMs + evalMs))),
+                'ollama.tokens_per_second': evalMs > 0 ? +(outputTokens / (evalMs / 1000)).toFixed(1) : 0,
+                'ollama.prompt_tokens_per_second': promptEvalMs > 0 ? +(uncachedTokens / (promptEvalMs / 1000)).toFixed(1) : 0,
+                ...(body.options.num_ctx !== undefined && { 'ollama.num_ctx': body.options.num_ctx }),
+
+                // Harness Diagnostics
+                'zuharness.tool_calls_requested': data.message?.tool_calls?.length ?? 0,
+                'zuharness.has_thinking': Boolean(data.message?.thinking),
+            });
+
+            // Tally rollups onto the root span (handle_prompt / execute_command)
+            const ctx = storage.getStore();
+            if (ctx?.rootSpan?.attributes) {
+                const rootAttrs = ctx.rootSpan.attributes;
+                rootAttrs['ollama.llm_call_count'] = (rootAttrs['ollama.llm_call_count'] ?? 0) + 1;
+                rootAttrs['ollama.total_load_duration_ms'] = Math.round((rootAttrs['ollama.total_load_duration_ms'] ?? 0) + loadMs);
+                rootAttrs['gen_ai.usage.input_tokens'] = (rootAttrs['gen_ai.usage.input_tokens'] ?? 0) + inputTokens;
+                rootAttrs['gen_ai.usage.cache_read.input_tokens'] = (rootAttrs['gen_ai.usage.cache_read.input_tokens'] ?? 0) + cachedTokens;
+                rootAttrs['gen_ai.usage.output_tokens'] = (rootAttrs['gen_ai.usage.output_tokens'] ?? 0) + outputTokens;
+            }
+
+            return data.message;
+        }
+    );
 }
 
-async function handleToolCalls(messages, endpoint) {
+async function handleToolCalls(messages, endpoint, options) {
     const lastMessage = messages[messages.length - 1];
 
     if (!lastMessage.tool_calls) {
@@ -177,159 +272,189 @@ async function handleToolCalls(messages, endpoint) {
     for (const toolCall of lastMessage.tool_calls) {
         const toolName = toolCall.function.name;
 
-        if (toolName === 'pwd') {
-            messages.push({
-                role: 'tool',
-                tool_call_id: toolCall.id,
-                tool_name: 'pwd',
-                content: process.cwd(),
-            });
-        } else if (toolName === 'save_to_file') {
-            const {
-                filepath,
-                content,
-            } = toolCall.function.arguments;
-            try {
-                await writeStringToFile(filepath, content, process.cwd());
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'save_to_file',
-                    content: 'Content saved to file',
-                });
-            } catch (e) {
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'save_to_file',
-                    content: `Error saving file: ${e.message}`,
-                });
-            }
-        } else if (toolName === 'generate_html_save_to_file') {
-            const {
-                filepath,
-                prompt,
-            } = toolCall.function.arguments;
-            const [response, ok] = await startPromptLoop(prompt, endpoint, 'webDev', [], 3, async (r, messages) => {
-                const { valid, errors } = await validateFullHtml(r);
+        await withSpan(
+            `execute_tool ${toolName}`,
+            {
+                'gen_ai.operation.name': 'execute_tool',
+                'gen_ai.tool.name': toolName,
+                'gen_ai.tool.type': 'function',
+                'zuharness.synthetic_confirmation': false,
+                ...(toolCall.id && { 'gen_ai.tool.call.id': toolCall.id }),
+                ...(options.spanAttributes || {}),
+            },
+            async (toolSpan) => {
+                if (toolName === 'pwd') {
+                    messages.push({
+                        role: 'tool',
+                        tool_call_id: toolCall.id,
+                        tool_name: 'pwd',
+                        content: process.cwd(),
+                    });
+                    toolSpan.attributes['zuharness.tool_success'] = true;
+                } else if (toolName === 'save_to_file') {
+                    const {
+                        filepath,
+                        content,
+                    } = toolCall.function.arguments;
+                    try {
+                        await writeStringToFile(filepath, content, process.cwd());
+                        messages.push({
+                            role: 'tool',
+                            tool_call_id: toolCall.id,
+                            tool_name: 'save_to_file',
+                            content: 'Content saved to file',
+                        });
+                        toolSpan.attributes['zuharness.tool_success'] = true;
+                    } catch (e) {
+                        messages.push({
+                            role: 'tool',
+                            tool_call_id: toolCall.id,
+                            tool_name: 'save_to_file',
+                            content: `Error saving file: ${e.message}`,
+                        });
+                        toolSpan.attributes['zuharness.tool_success'] = false;
+                    }
+                } else if (toolName === 'generate_html_save_to_file') {
+                    const {
+                        filepath,
+                        prompt,
+                    } = toolCall.function.arguments;
+                    const [response, ok] = await startPromptLoop(prompt, endpoint, 'webDev', [], {
+                        maxErrors: 3,
+                        validateCB: async (r, messages) => {
+                            const { valid, errors } = await validateFullHtml(stripMarkdownCodeBackticks(r));
 
-                if (valid) {
-                    return true;
+                            if (valid) {
+                                return true;
+                            }
+
+                            messages.push({
+                                role: 'user',
+                                content: [
+                                    'There are errors with the HTML that you returned.',
+                                    'Please make sure you return the full HTML and not just a fragment.',
+                                    'Do not wrap the html with markdown backticks.',
+                                    'And see all the specific errors below:',
+                                    ...errors
+                                ].join("\n"),
+                            })
+
+                            return false;
+                        },
+                        ...options
+                    });
+
+                    if (!ok) {
+                        messages.push({
+                            role: 'tool',
+                            tool_call_id: toolCall.id,
+                            tool_name: 'generate_html_save_to_file',
+                            content: `Error generating html`,
+                        });
+                        toolSpan.attributes['zuharness.tool_success'] = false;
+                        return;
+                    }
+
+                    console.log('WebDev Response:');
+                    console.log(response);
+
+                    // TODO - validate the html, and start a new prompt loop if invalid
+                    try {
+                        await writeStringToFile(filepath, stripMarkdownCodeBackticks(response), process.cwd());
+                        messages.push({
+                            role: 'tool',
+                            tool_call_id: toolCall.id,
+                            tool_name: 'generate_html_save_to_file',
+                            content: 'html generated and saved to file!',
+                        });
+                        toolSpan.attributes['zuharness.tool_success'] = true;
+                    } catch (e) {
+                        messages.push({
+                            role: 'tool',
+                            tool_call_id: toolCall.id,
+                            tool_name: 'generate_html_save_to_file',
+                            content: `Error saving html: ${e.message}`,
+                        });
+                        toolSpan.attributes['zuharness.tool_success'] = false;
+                    }
+                } else if (toolName === 'update_html_file') {
+                    const {
+                        filepath,
+                        prompt,
+                    } = toolCall.function.arguments;
+                    const html = await readFile(filepath, process.cwd());
+
+                    const fullPrompt = [
+                        prompt,
+                        '',
+                        'Below is the HTML you need to update:',
+                        '',
+                        '```html',
+                        html,
+                        '```',
+                    ].join("\n");
+
+                    const [response, ok] = await startPromptLoop(fullPrompt, endpoint, 'webDev', [], {
+                        maxErrors: 3,
+                        validateCB: async (r, messages) => {
+                            const { valid, errors } = await validateFullHtml(stripMarkdownCodeBackticks(r));
+
+                            if (valid) {
+                                return true;
+                            }
+
+                            messages.push({
+                                role: 'user',
+                                content: [
+                                    'There are errors with the HTML that you returned.',
+                                    'Please make sure you return the full HTML and not just a fragment.',
+                                    'Do not wrap the html with markdown backticks.',
+                                    'And see all the specific errors below:',
+                                    ...errors
+                                ].join("\n"),
+                            })
+
+                            return false;
+                        },
+                        ...options,
+                    });
+
+                    if (!ok) {
+                        messages.push({
+                            role: 'tool',
+                            tool_call_id: toolCall.id,
+                            tool_name: 'update_html_file',
+                            content: `Error generating html`,
+                        });
+                        toolSpan.attributes['zuharness.tool_success'] = false;
+                        return;
+                    }
+
+                    console.log('WebDev Response:');
+                    console.log(response);
+
+                    // TODO - validate the html, and start a new prompt loop if invalid
+                    try {
+                        await writeStringToFile(filepath, stripMarkdownCodeBackticks(response), process.cwd());
+                        messages.push({
+                            role: 'tool',
+                            tool_call_id: toolCall.id,
+                            tool_name: 'update_html_file',
+                            content: 'html generated and saved to file!',
+                        });
+                        toolSpan.attributes['zuharness.tool_success'] = true;
+                    } catch (e) {
+                        messages.push({
+                            role: 'tool',
+                            tool_call_id: toolCall.id,
+                            tool_name: 'update_html_file',
+                            content: `Error saving html: ${e.message}`,
+                        });
+                        toolSpan.attributes['zuharness.tool_success'] = false;
+                    }
                 }
-
-                messages.push({
-                    role: 'user',
-                    content: [
-                        'There are errors with the HTML that you returned.',
-                        'Please make sure you return the full HTML and not just a fragment.',
-                        'Do not wrap the html with markdown backticks.',
-                        'And see all the specific errors below:',
-                        ...errors
-                    ].join("\n"),
-                })
-
-                return false;
-            });
-
-            if (!ok) {
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'generate_html_save_to_file',
-                    content: `Error generating html`,
-                });
-                return;
-            }
-
-            console.log('WebDev Response:');
-            console.log(response);
-
-            // TODO - validate the html, and start a new prompt loop if invalid
-            try {
-                await writeStringToFile(filepath, response, process.cwd());
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'generate_html_save_to_file',
-                    content: 'html generated and saved to file!',
-                });
-            } catch (e) {
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'generate_html_save_to_file',
-                    content: `Error saving html: ${e.message}`,
-                });
-            }
-        } else if (toolName === 'update_html_file') {
-            const {
-                filepath,
-                prompt,
-            } = toolCall.function.arguments;
-            const html = await readFile(filepath, process.cwd());
-
-            const fullPrompt = [
-                prompt,
-                '',
-                'Below is the HTML you need to update:',
-                '',
-                '```html',
-                html,
-                '```',
-            ].join("\n");
-
-            const [response, ok] = await startPromptLoop(fullPrompt, endpoint, 'webDev', [], 3, async (r, messages) => {
-                const { valid, errors } = await validateFullHtml(r);
-
-                if (valid) {
-                    return true;
-                }
-
-                messages.push({
-                    role: 'user',
-                    content: [
-                        'There are errors with the HTML that you returned.',
-                        'Please make sure you return the full HTML and not just a fragment.',
-                        'Do not wrap the html with markdown backticks.',
-                        'And see all the specific errors below:',
-                        ...errors
-                    ].join("\n"),
-                })
-
-                return false;
-            });
-
-            if (!ok) {
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'update_html_file',
-                    content: `Error generating html`,
-                });
-                return;
-            }
-
-            console.log('WebDev Response:');
-            console.log(response);
-
-            // TODO - validate the html, and start a new prompt loop if invalid
-            try {
-                await writeStringToFile(filepath, response, process.cwd());
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'update_html_file',
-                    content: 'html generated and saved to file!',
-                });
-            } catch (e) {
-                messages.push({
-                    role: 'tool',
-                    tool_call_id: toolCall.id,
-                    tool_name: 'update_html_file',
-                    content: `Error saving html: ${e.message}`,
-                });
-            }
-        }
+            },
+        );
     }
 }
 
@@ -337,81 +462,108 @@ async function handleToolCalls(messages, endpoint) {
  * @param {string} prompt
  * @param {string} endpoint
  */
-async function startPromptLoop(prompt, endpoint, model, messages, maxErrors, validateCB) {
-    if (!prompt) {
-        return '';
-    }
+async function startPromptLoop(prompt, endpoint, role, messages, options) {
+    return await withSpan(
+        `invoke_agent ${role}`,
+        {
+            'gen_ai.operation.name': 'invoke_agent',
+            'gen_ai.agent.name': role,
+            'gen_ai.provider.name': 'ollama',
+            'gen_ai.request.model': MODELS[role].model,
+            'zuharness.max_cycles': 5,
+            ...(options.spanAttributes || {}),
+        },
+        async (agentSpan) => {
+            if (!prompt) {
+                return ['', true];
+            }
 
-    if (!(model in MODELS)) {
-        return 'Invalid model';
-    }
+            if (!(role in MODELS)) {
+                return ['Invalid model', false];
+            }
 
-    if (messages.length === 0) {
-        messages.push({
-            role: 'system',
-            content: MODELS[model].systemMessage,
-        });
-    }
+            if (messages.length === 0) {
+                messages.push({
+                    role: 'system',
+                    content: MODELS[role].systemMessage,
+                });
+            }
 
-    let looping = true;
-    let failCount = 0;
-    let ok = true;
-    let response = '';
+            const {
+                maxErrors = 5,
+                validateCB = null,
+            } = options;
 
-    // The loop starts with a user prompt.
-    messages.push({
-        role: 'user',
-        content: prompt,
-    });
+            let cycles = 0;
+            const toolsInvoked = [];
+            let looping = true;
+            let failCount = 0;
+            let ok = true;
+            let response = '';
 
-    while (looping) {
-        const message = await sendMessages(model, messages, endpoint);
+            // The loop starts with a user prompt.
+            messages.push({
+                role: 'user',
+                content: prompt,
+            });
 
-        switch (message.role) {
-            case 'system':
-            case 'user':
-                // Shouldn't happen, we only send system and user messages.
-                break;
-            case 'assistant':
-                if (message.tool_calls && message.tool_calls.length) {
-                    messages.push({
-                        role: message.role,
-                        content: message.content,
-                        tool_calls: message.tool_calls,
-                    });
-                    // Handle tool call.
-                    await handleToolCalls(messages, endpoint);
-                } else {
-                    // This is a response to the user and ends the loop.
-                    messages.push({
-                        role: message.role,
-                        content: message.content,
-                    });
-                    response = message.content;
+            while (looping) {
+                cycles++;
+                const message = await sendMessages(role, messages, endpoint, options);
 
-                    if (validateCB) {
-                        const valid = await validateCB(response, messages);
-                        looping = !valid;
+                switch (message.role) {
+                    case 'system':
+                    case 'user':
+                        // Shouldn't happen, we only send system and user messages.
+                        break;
+                    case 'assistant':
+                        if (message.tool_calls && message.tool_calls.length) {
+                            toolsInvoked.push(...(message.tool_calls.map((t) => t.function.name)));
+                            messages.push({
+                                role: message.role,
+                                content: message.content,
+                                tool_calls: message.tool_calls,
+                            });
+                            // Handle tool call.
+                            await handleToolCalls(messages, endpoint, options);
+                        } else {
+                            // This is a response to the user and ends the loop.
+                            messages.push({
+                                role: message.role,
+                                content: message.content,
+                            });
+                            response = message.content;
 
-                        if (!valid) {
-                            failCount += 1;
+                            if (validateCB) {
+                                const valid = await validateCB(response, messages);
+                                looping = !valid;
+
+                                if (!valid) {
+                                    failCount += 1;
+                                }
+
+                                if (failCount >= maxErrors) {
+                                    looping = false;
+                                    ok = false;
+                                }
+                            } else {
+                                looping = false;
+                            }
                         }
-
-                        if (failCount >= maxErrors) {
-                            looping = false;
-                            ok = false;
-                        }
-                    } else {
-                        looping = false;
-                    }
+                        break;
+                    default:
+                        break;
                 }
-                break;
-            default:
-                break;
-        }
-    }
+            }
 
-    return [response, ok];
+            Object.assign(agentSpan.attributes, {
+                'zuharness.loop_cycles': cycles,
+                'zuharness.tools_invoked': toolsInvoked,
+                'zuharness.stop_reason': 'completed',
+            });
+            return [response, ok];
+        }
+    );
 }
 
 /** @typedef {'system'|'user'|'assistant'|'tool'} ChatMessageRole */
@@ -437,84 +589,113 @@ async function startPromptLoop(prompt, endpoint, model, messages, maxErrors, val
  * @property {ChatTool[]?}     tool_calls
  */
 
-async function handleSlashCommand(command, args, model, messages) {
-    let running = true;
+async function handleSlashCommand(command, args, model, messages, options) {
+    return runTrace(
+        `execute_command /${command}`,
+        {
+            'zuharness.input_type': 'command',
+            'zuharness.command_name': `/${command}`,
+            'zuharness.command_args': args,
+            ...(options.spanAttributes || {}),
+        },
+        async () => {
+            let running = true;
 
-    switch (command) {
-        case 'quit':
-        case 'exit':
-            running = false;
-            break;
-        case 'help':
-        case '?':
-            console.log(commands);
-            break;
-        case 'sessions':
-            const sessionIds = await getSessionIds(sessionsPath);
-            console.log(`Session Ids:\n${sessionIds.join("\n")}`);
-            break;
-        case 'session':
-            console.log("Session info:");
-            if (messages.length) {
-                console.log('TODO');
-            } else {
-                console.log('  empty');
+            switch (command) {
+                case 'quit':
+                case 'exit':
+                    running = false;
+                    break;
+                case 'help':
+                case '?':
+                    console.log(commands);
+                    break;
+                case 'sessions':
+                    const sessionIds = await getSessionIds(sessionsPath);
+                    console.log(`Session Ids:\n${sessionIds.join("\n")}`);
+                    break;
+                case 'session':
+                    console.log("Session info:");
+                    if (messages.length) {
+                        console.log('TODO');
+                    } else {
+                        console.log('  empty');
+                    }
+                    break;
+                case 'save':
+                    if (args.length !== 1) {
+                        console.log('must specify a session id (you make it up, but try not to overwrite one found in /sessions)');
+                    } else {
+                        await saveSession(args[0], messages);
+                        console.log(`saved session ${args[0]}`);
+                    }
+                    break;
+                case 'resume':
+                    if (args.length !== 1) {
+                        console.log('Must specify the session id to resume (try using /sessions first)');
+                    } else {
+                        let msgs = await readJsonFile(getSessionPathFromId(args[0]), sessionsPath);
+                        messages = [...msgs];
+                        console.log(`resuming session ${args[0]}`);
+                    }
+                    break;
+                case 'clear':
+                    messages = [{
+                        role: 'system',
+                        content: MODELS[model].systemMessage,
+                    }];
+                    console.log('Session cleared');
+                    break;
+                case 'rewind':
+                    console.log('TODO');
+                    break;
+                default:
+                    console.log('ERROR: Unknown command');
+                    break;
             }
-            break;
-        case 'save':
-            if (args.length !== 1) {
-                console.log('must specify a session id (you make it up, but try not to overwrite one found in /sessions)');
-            } else {
-                await saveSession(args[0], messages);
-                console.log(`saved session ${args[0]}`);
-            }
-            break;
-        case 'resume':
-            if (args.length !== 1) {
-                console.log('Must specify the session id to resume (try using /sessions first)');
-            } else {
-                let msgs = await readJsonFile(getSessionPathFromId(args[0]), sessionsPath);
-                messages = [...msgs];
-                console.log(`resuming session ${args[0]}`);
-            }
-            break;
-        case 'clear':
-            messages = [{
-                role: 'system',
-                content: MODELS[model].systemMessage,
-            }];
-            console.log('Session cleared');
-            break;
-        case 'rewind':
-            console.log('TODO');
-            break;
-        default:
-            console.log('ERROR: Unknown command');
-            break;
-    }
 
-    return running;
+            return running;
+        }
+    );
 }
 
 /**
  * @param {string} endpoint
+ * @param {string} model
+ * @param {object} options
  */
-async function main(endpoint) {
+export async function harnessMain(endpoint, model = 'orchestrator', options = {}) {
+    if (!(model in MODELS)) {
+        throw new Error('Invalid model');
+    }
+
+    const {
+        getUserPrompt = multilinePrompt,
+    } = options;
+
     let running = true;
     /** @type {ChatMessage[]} */
     const messages = [];
 
     while (running) {
-        const userInput = await multilinePrompt('>>> ');
+        const userInput = await getUserPrompt('>>> ');
 
         if (userInput.charAt(0) === '/') {
             const commandLine = userInput.split('/')[1];
             const [command, ...args] = commandLine.split(' ');
-            console.log({ command, args });
-            running = await handleSlashCommand(command, args, 'orchestrator', messages);
+            running = await handleSlashCommand(command, args, model, messages, options);
         } else {
             // Send prompt.
-            const [response] = await startPromptLoop(userInput, endpoint, 'orchestrator', messages);
+            const [response] = await runTrace(
+                'handle_prompt',
+                {
+                    'zuharness.input_type': 'prompt',
+                    ...(options.spanAttributes || {}),
+                },
+                async () => {
+                    return await startPromptLoop(userInput, endpoint, model, messages, options);
+                },
+            );
             console.log(response);
         }
 
@@ -524,4 +705,12 @@ async function main(endpoint) {
     }
 }
 
-main(process.env.ENDPOINT);
+const currentFile = import.meta.filename;
+const entryFile = path.resolve(process.argv[1]);
+const isMain = currentFile === entryFile;
+
+if (isMain) {
+    const [model] = process.argv.slice(2);
+    await harnessMain(process.env.ENDPOINT, model);
+}
+

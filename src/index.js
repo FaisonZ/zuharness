@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import { getSessionIds, multilinePrompt, readFile, readJsonFile, saveJsonArray, stripMarkdownCodeBackticks, validateFullHtml, writeStringToFile } from './utils-from-ai.js';
 import { runTrace, storage, withSpan } from './telemetry-from-ai.js';
+import { setTimeout } from 'node:timers/promises';
 
 /** @type {ChatTool[]} */
 const tools = [
@@ -80,24 +81,66 @@ const tools = [
 ];
 
 const MODELS = {
-    orchestrator: {
+    router: {
+        model: 'qwen2.5:1.5b',
+        options: {
+            num_ctx: 2048,
+            num_gpu: 0,
+            num_predict: 64,
+            temperature: 0,
+            num_thread: 8,
+        },
+        body: {
+            keep_alive: '10m',
+            format: {
+                type: 'object',
+                properties: {
+                    route: { type: 'string', enum: ['planner', 'coder'] },
+                    filepath: { type: ['string', 'null'] },
+                },
+                required: ['route', 'filepath'],
+            },
+        },
+        sendTools: false,
+        systemMessage: [
+            `You are a prompt router. Analyze the prompt and determine which agent it should route to.`,
+            `If the prompt specifies a file, then include it as the filepath. Only extract actual file paths, not URLs or library names.`,
+            `Otherwise, use the value of Active Filepath below.`,
+            `If no filepath is specified in the prompt and Active Filepath is null, then set filepath to null.`,
+            ``,
+            `**Valid routes:**`,
+            `* planner`,
+            `  * For architecture, multi-step tasks, or general questions`,
+            `* coder`,
+            `  * For writing, editing and debugging code`,
+            ``,
+            `**Active Filepath**: null`,
+        ].join("\n"),
+    },
+    planner: {
         model: 'qwen3.5:4b',
         options: {
             num_ctx: 8192,
         },
         sendTools: true,
+        body: {
+            keep_alive: '10m',
+        },
         systemMessage: [
             'You are a planner and a delegator. You take time to understand what is being asked.',
             'You determine if something should be tackled in one go, or as smaller tasks.',
             'Do not talk overly long. If a prompt is best answered with a few words, then use no more than a few sentences.',
         ].join("\n"),
     },
-    webDev: {
+    coder: {
         model: 'qwen2.5-coder:7b',
         options: {
             num_ctx: 6144,
         },
         sendTools: false,
+        body: {
+            keep_alive: '10m',
+        },
         systemMessage: [
             'You are a web developer who prides himself in handcrafting html pages. You only style with tailwind classes, never write your own css!',
             'You take requirements and follow them to the tee. You determine creative ways to deliver on those requirements.',
@@ -157,6 +200,118 @@ const commands = [
     'use meta + enter to add another line',
 ].join("\n");
 
+export async function unloadAgent(role, endpoint) {
+    const body = {
+        model: MODELS[role].model,
+        keep_alive: 0,
+    };
+    const opts = {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+    };
+
+    const res = await fetch(`${endpoint}/api/chat`, opts);
+    if (!res.ok) {
+        throw new Error(`Failed to unload ${body.model}: ${res.status} ${res.statusText}`);
+    }
+
+    const response = await res.json();
+
+    return Boolean(response.done && response.done_reason === 'unload');
+}
+
+export async function pollUnloadStatus(role, endpoint) {
+    const maxAttempts = 20;
+    const timeout = 100;
+    const model = MODELS[role].model;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        await setTimeout(timeout);
+
+        const res = await fetch(`${endpoint}/api/ps`);
+        if (!res.ok) {
+            throw new Error(`Failed to poll /api/ps: ${res.status} ${res.statusText}`);
+        }
+
+        const { models = [] } = await res.json();
+        const isStillLoaded = models.some((m) => m.model === model);
+
+        if (!isStillLoaded) {
+            return { unloaded: true, attempts: attempt };
+        }
+    }
+
+    return { unloaded: false, attempts: maxAttempts };
+}
+
+let lastLoadedGpuRole = '';
+
+async function unloadModelMaybe(role, endpoint) {
+    const targetModel = MODELS[role].model;
+
+    return await withSpan(
+        `ensure_gpu_ready ${targetModel}`,
+        {
+            'gen_ai.provider.name': 'ollama',
+            'gen_ai.request.model': targetModel,
+            'zuharness.llm_role': role,
+        },
+        async (span) => {
+            if (!lastLoadedGpuRole) {
+                span.attributes['zuharness.vram_action'] = 'cold_start';
+                return true;
+            }
+
+            if (role === lastLoadedGpuRole) {
+                span.attributes['zuharness.vram_action'] = 'warm';
+                return true;
+            }
+
+            const lastLoadedGpuModel = MODELS[lastLoadedGpuRole].model;
+
+            span.attributes['zuharness.vram_action'] = 'swap';
+            span.attributes['zuharness.unload_model'] = lastLoadedGpuModel;
+
+            const unloadSent = await withSpan(
+                `unload_model ${lastLoadedGpuModel}`,
+                {
+                    'gen_ai.provider.name': 'ollama',
+                    'gen_ai.request.model': lastLoadedGpuModel,
+                    'zuharness.llm_role': lastLoadedGpuRole,
+                },
+                async () => unloadAgent(lastLoadedGpuRole, endpoint),
+            );
+
+            // Hopefully this doesn't happen.
+            if (!unloadSent) {
+                return false;
+            }
+
+            const { unloaded } = await withSpan(
+                `wait_for_unload ${lastLoadedGpuModel}`,
+                {
+                    'gen_ai.provider.name': 'ollama',
+                    'gen_ai.request.model': lastLoadedGpuModel,
+                    'zuharness.llm_role': lastLoadedGpuRole,
+                },
+                async (pollSpan) => {
+                    const results = await pollUnloadStatus(lastLoadedGpuRole, endpoint);
+
+                    pollSpan.attributes['zuharness.poll_attempts'] = results.attempts;
+                    pollSpan.attributes['zuharness.unloaded'] = results.unloaded;
+
+                    return results;
+                },
+            );
+
+            return unloaded;
+        }
+    );
+}
+
 async function sendMessages(role, messages, endpoint, options = {}) {
     return await withSpan(
         `chat ${MODELS[role].model}`,
@@ -174,6 +329,7 @@ async function sendMessages(role, messages, endpoint, options = {}) {
                 stream: false,
                 keep_alive: '0',
                 options: MODELS[role].options || {},
+                ...(MODELS[role].body || {}),
             };
 
             if (MODELS[role].sendTools) {
@@ -186,17 +342,28 @@ async function sendMessages(role, messages, endpoint, options = {}) {
             const opts = {
                 method: 'POST',
                 headers: {
-                    'ContentType': 'application/json',
+                    'Content-Type': 'application/json',
                 },
                 body: JSON.stringify(body),
             };
 
             console.log(opts);
 
+            if (role !== 'router') {
+                const ready = await unloadModelMaybe(role, endpoint);
+                if (!ready) {
+                    throw new Error(`GPU VRAM not ready for ${role}: failed to unload ${lastLoadedGpuRole}`);
+                }
+            }
+
             const res = await fetch(`${endpoint}/api/chat`, opts);
 
             if (!res.ok) {
                 throw new Error(`Ollama HTTP ${res.status}: ${await res.text()}`);
+            }
+
+            if (role !== 'router') {
+                lastLoadedGpuRole = role;
             }
 
             const data = await res.json();
@@ -319,7 +486,7 @@ async function handleToolCalls(messages, endpoint, options) {
                         filepath,
                         prompt,
                     } = toolCall.function.arguments;
-                    const [response, ok] = await startPromptLoop(prompt, endpoint, 'webDev', [], {
+                    const [response, ok] = await startPromptLoop(prompt, endpoint, 'coder', [], {
                         maxErrors: 3,
                         validateCB: async (r, messages) => {
                             const { valid, errors } = await validateFullHtml(stripMarkdownCodeBackticks(r));
@@ -394,7 +561,7 @@ async function handleToolCalls(messages, endpoint, options) {
                         '```',
                     ].join("\n");
 
-                    const [response, ok] = await startPromptLoop(fullPrompt, endpoint, 'webDev', [], {
+                    const [response, ok] = await startPromptLoop(fullPrompt, endpoint, 'coder', [], {
                         maxErrors: 3,
                         validateCB: async (r, messages) => {
                             const { valid, errors } = await validateFullHtml(stripMarkdownCodeBackticks(r));
@@ -659,12 +826,74 @@ async function handleSlashCommand(command, args, model, messages, options) {
     );
 }
 
+async function routePrompt(prompt, messages, endpoint, options) {
+    return await withSpan(
+        `invoke_agent router`,
+        {
+            'gen_ai.operation.name': 'invoke_agent',
+            'gen_ai.agent.name': 'router',
+            'gen_ai.provider.name': 'ollama',
+            'gen_ai.request.model': MODELS.router.model,
+            ...(options.spanAttributes || {}),
+        },
+        async (agentSpan) => {
+            if (!prompt) {
+                return { route: '', filepath: '', error: 'No prompt' };
+            }
+
+            if (messages.length === 0) {
+                messages.push({
+                    role: 'system',
+                    content: MODELS.router.systemMessage,
+                });
+            }
+
+            let response = { route: '', filepath: '', error: 'No response' };
+
+            // The loop starts with a user prompt.
+            messages.push({
+                role: 'user',
+                content: prompt,
+            });
+
+            const message = await sendMessages('router', messages, endpoint, options);
+
+            switch (message.role) {
+                case 'system':
+                case 'user':
+                    // Shouldn't happen, we only send system and user messages.
+                    break;
+                case 'assistant':
+                    console.log(message);
+                    // This is a response to the user and ends the loop.
+                    messages.push({
+                        role: message.role,
+                        content: message.content,
+                    });
+
+                    response = JSON.parse(message.content);
+                    response.error = '';
+                    break;
+                default:
+                    break;
+            }
+
+            Object.assign(agentSpan.attributes, {
+                'zuharness.route_selection': response.route || 'invalid',
+                'zuharness.has_filepath': !!response.filepath,
+            });
+
+            return response;
+        }
+    );
+}
+
 /**
  * @param {string} endpoint
  * @param {string} model
  * @param {object} options
  */
-export async function harnessMain(endpoint, model = 'orchestrator', options = {}) {
+export async function harnessMain(endpoint, model = 'planner', options = {}) {
     if (!(model in MODELS)) {
         throw new Error('Invalid model');
     }
@@ -674,6 +903,8 @@ export async function harnessMain(endpoint, model = 'orchestrator', options = {}
     } = options;
 
     let running = true;
+    /** @type {ChatMessage[]} */
+    const routeMessages = [];
     /** @type {ChatMessage[]} */
     const messages = [];
 
@@ -693,7 +924,15 @@ export async function harnessMain(endpoint, model = 'orchestrator', options = {}
                     ...(options.spanAttributes || {}),
                 },
                 async () => {
-                    return await startPromptLoop(userInput, endpoint, model, messages, options);
+                    // Determine Routing.
+                    const { route, filepath, error } = await routePrompt(userInput, routeMessages, endpoint, options);
+                    console.log({ route, filepath, error });
+
+                    if (route === 'planner') {
+                        return await startPromptLoop(userInput, endpoint, 'planner', messages, options);
+                    } else {
+                        console.log(`Didn't do coder yet`);
+                    }
                 },
             );
             console.log(response);
